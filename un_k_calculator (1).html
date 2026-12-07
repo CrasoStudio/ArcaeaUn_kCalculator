@@ -1,0 +1,184 @@
+<!doctype html>
+<html lang="zh-Hant">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>un_k 計算器</title>
+<style>
+  :root { color-scheme: light dark; font-family: system-ui, -apple-system, "Segoe UI", sans-serif; }
+  body { max-width: 900px; margin: 36px auto; padding: 0 18px; line-height: 1.6; }
+  h1 { font-size: 1.7rem; margin-bottom: .25rem; }
+  .muted { color: GrayText; }
+  textarea { box-sizing: border-box; width: 100%; min-height: 270px; padding: 12px; border: 1px solid #8888; border-radius: 9px; font: 13px/1.5 ui-monospace, SFMono-Regular, Consolas, monospace; }
+  input[type=file] { max-width: 100%; }
+  button { border: 0; border-radius: 8px; padding: 10px 17px; font-weight: 650; cursor: pointer; background: #2563eb; color: white; }
+  button:disabled { opacity: .5; cursor: not-allowed; }
+  .row { display: flex; flex-wrap: wrap; align-items: center; gap: 12px; margin: 14px 0; }
+  .panel { border: 1px solid #8885; border-radius: 12px; padding: 16px; margin-top: 18px; }
+  #result { overflow-wrap: anywhere; font: 600 1.05rem ui-monospace, monospace; }
+  #error { color: #d33; white-space: pre-wrap; }
+  code { overflow-wrap: anywhere; }
+  .small { font-size: .92rem; }
+</style>
+</head>
+<body>
+<h1>un_k 計算器</h1>
+<p class="muted">選擇 <code>un</code> plist 檔，或直接貼上 XML。計算方式依照 XML 中 <code>&lt;dict&gt;</code> 的 key/value 原始排列順序組合字串，再計算其 MD5。</p>
+
+<div class="row">
+  <label for="file">選擇 un 檔：</label>
+  <input id="file" type="file">
+</div>
+<label for="source"><strong>或貼上 un 檔 XML：</strong></label>
+<textarea id="source" spellcheck="false" placeholder="<?xml version=&quot;1.0&quot; encoding=&quot;UTF-8&quot;?>
+<plist version=&quot;1.0&quot;>
+  <dict>
+    <key>fractureray|2|101</key>
+    <integer>0</integer>
+  </dict>
+</plist>"></textarea>
+<div class="row">
+  <button id="calculate">計算 un_k</button>
+  <button id="copy" disabled>複製結果</button>
+</div>
+
+<section class="panel" aria-live="polite">
+  <strong>un_k（MD5）</strong>
+  <p id="result">尚未計算</p>
+  <div id="error" role="alert"></div>
+  <p id="details" class="small muted"></p>
+</section>
+
+<section class="panel small">
+  <strong>計算規則</strong>
+  <p>先讀取 <code>&lt;dict&gt;</code> 中每組 <code>&lt;key&gt;</code> 與 <code>&lt;integer&gt;</code>，再按 key 字串字典序<strong>降序排列</strong>，組成：</p>
+  <p><code>key&amp;integer$key&amp;integer$... </code></p>
+  <p>最後一組後面也會保留一個 <code>$</code>。MD5 使用 UTF-8 位元組計算，輸出 32 位小寫十六進位字串。</p>
+  <p class="muted">注意：此頁面不沿用 XML 原始排列順序，而是按 key 字串字典序降序排列。這與你提供的校驗示例一致。</p>
+</section>
+
+<script>
+"use strict";
+const $ = id => document.getElementById(id);
+let lastHash = "";
+
+$("file").addEventListener("change", async event => {
+  const file = event.target.files && event.target.files[0];
+  if (!file) return;
+  try { $("source").value = await file.text(); $("error").textContent = ""; }
+  catch (e) { $("error").textContent = "讀取檔案失敗：" + e.message; }
+});
+
+$("calculate").addEventListener("click", () => {
+  $("error").textContent = "";
+  $("result").textContent = "計算中…";
+  $("details").textContent = "";
+  $("copy").disabled = true;
+  try {
+    let xml = $("source").value.trim();
+    if (!xml) throw new Error("請先選擇檔案或貼上 XML。");
+    // Some plist exports incorrectly self-close the DOCTYPE declaration ("/>"),
+    // which is invalid XML. Normalize that header before DOMParser sees it.
+    xml = xml.replace(/(<!DOCTYPE\s+plist\b[^>]*?)\/>/i, "$1>");
+    const doc = new DOMParser().parseFromString(xml, "application/xml");
+    if (doc.querySelector("parsererror")) throw new Error("XML 格式錯誤，請確認檔案完整且格式正確。");
+    const plist = doc.documentElement;
+    if (!plist || plist.localName !== "plist") throw new Error("找不到 plist 根元素。");
+    const dict = Array.from(plist.children).find(el => el.localName === "dict");
+    if (!dict) throw new Error("plist 中找不到 dict。");
+
+    const nodes = Array.from(dict.children);
+    if (nodes.length === 0) throw new Error("dict 是空的。");
+    if (nodes.length % 2 !== 0) throw new Error("dict 內的 key/value 數量不完整。");
+
+    const entries = [];
+    for (let i = 0; i < nodes.length; i += 2) {
+      const keyNode = nodes[i], valueNode = nodes[i + 1];
+      if (keyNode.localName !== "key") throw new Error(`第 ${i + 1} 個元素不是 key。`);
+      if (valueNode.localName !== "integer") throw new Error(`key「${keyNode.textContent}」的值不是 integer。`);
+      const key = keyNode.textContent;
+      const rawInt = valueNode.textContent.trim();
+      if (!/^[+-]?\d+$/.test(rawInt)) throw new Error(`key「${key}」的 integer 值無效：${rawInt}`);
+      // plist integer 轉成標準十進位表示。
+      const integer = BigInt(rawInt).toString();
+      entries.push({ key, integer });
+    }
+
+    // 關鍵規則：依 key 字串的字典序降序排列，而不是沿用 XML 原始順序。
+    // 這與題目中 fractureray|2、fractureray|1、fractureray|0 的示例順序一致。
+    entries.sort((a, b) => a.key < b.key ? 1 : a.key > b.key ? -1 : 0);
+    const payload = entries.map(({ key, integer }) => key + "&" + integer + "$").join("");
+
+    lastHash = md5(payload);
+    $("result").textContent = lastHash;
+    $("details").textContent = `共 ${entries.length} 組 key/integer。已按 key 字典序降序排列。送入 MD5 的原始字串長度：${new TextEncoder().encode(payload).length} bytes。`;
+    $("copy").disabled = false;
+  } catch (e) {
+    lastHash = "";
+    $("result").textContent = "計算失敗";
+    $("error").textContent = e.message;
+  }
+});
+
+$("copy").addEventListener("click", async () => {
+  if (!lastHash) return;
+  try {
+    await navigator.clipboard.writeText(lastHash);
+    $("copy").textContent = "已複製";
+    setTimeout(() => $("copy").textContent = "複製結果", 1400);
+  } catch {
+    $("error").textContent = "瀏覽器未允許剪貼簿存取，請手動選取結果複製。";
+  }
+});
+
+// MD5 implementation (RFC 1321), operating on UTF-8 bytes.
+function md5(input) {
+  const bytes = new TextEncoder().encode(input);
+  const bitLen = bytes.length * 8;
+  const paddedLen = (((bytes.length + 8) >>> 6) + 1) * 64;
+  const data = new Uint8Array(paddedLen);
+  data.set(bytes);
+  data[bytes.length] = 0x80;
+  const view = new DataView(data.buffer);
+  const low = bitLen >>> 0;
+  const high = Math.floor(bitLen / 0x100000000) >>> 0;
+  view.setUint32(paddedLen - 8, low, true);
+  view.setUint32(paddedLen - 4, high, true);
+
+  const shifts = [
+    7,12,17,22, 7,12,17,22, 7,12,17,22, 7,12,17,22,
+    5,9,14,20, 5,9,14,20, 5,9,14,20, 5,9,14,20,
+    4,11,16,23, 4,11,16,23, 4,11,16,23, 4,11,16,23,
+    6,10,15,21, 6,10,15,21, 6,10,15,21, 6,10,15,21
+  ];
+  const K = Array.from({length:64}, (_,i) => Math.floor(Math.abs(Math.sin(i+1)) * 0x100000000) >>> 0);
+  let a0 = 0x67452301, b0 = 0xefcdab89, c0 = 0x98badcfe, d0 = 0x10325476;
+  const add = (x,y) => (x + y) >>> 0;
+  const rol = (x,n) => (x << n) | (x >>> (32-n));
+
+  for (let offset = 0; offset < paddedLen; offset += 64) {
+    const M = new Uint32Array(16);
+    for (let j=0; j<16; j++) M[j] = view.getUint32(offset + j*4, true);
+    let A=a0, B=b0, C=c0, D=d0;
+    for (let i=0; i<64; i++) {
+      let F, g;
+      if (i < 16) { F = (B & C) | (~B & D); g = i; }
+      else if (i < 32) { F = (D & B) | (~D & C); g = (5*i+1)%16; }
+      else if (i < 48) { F = B ^ C ^ D; g = (3*i+5)%16; }
+      else { F = C ^ (B | ~D); g = (7*i)%16; }
+      const nextD = D;
+      D = C; C = B;
+      const sum = add(add(A, F >>> 0), add(K[i], M[g]));
+      B = add(B, rol(sum, shifts[i]) >>> 0);
+      A = nextD;
+    }
+    a0=add(a0,A); b0=add(b0,B); c0=add(c0,C); d0=add(d0,D);
+  }
+  const out = new Uint8Array(16);
+  const outView = new DataView(out.buffer);
+  [a0,b0,c0,d0].forEach((v,i) => outView.setUint32(i*4, v, true));
+  return Array.from(out, b => b.toString(16).padStart(2,"0")).join("");
+}
+</script>
+</body>
+</html>
